@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Modified by Open Frontiers in 2026. See the top of README.md for what changed.
 
 """Lite mode: direct, model-free requests to the target services.
 
@@ -102,6 +103,7 @@ ROUTES = tuple(Route(*row) for row in (
     ("browser.tab_close", "browser", "POST", "/navigation/close_tab", True, "Close a tab"),
     ("browser.click", "browser", "POST", "/interaction/click_element", True, "Click an element"),
     ("browser.input_text", "browser", "POST", "/interaction/input_text", True, "Type into an element"),
+    ("browser.fill_form", "browser", "POST", "/interaction/fill_form", True, "Fill several form fields and read them back"),
     ("browser.scroll", "browser", "POST", "/interaction/scroll", True, "Scroll the page"),
     ("browser.dropdown_options", "browser", "POST", "/interaction/get_dropdown_options", False, "List dropdown options"),
     ("browser.dropdown_select", "browser", "POST", "/interaction/select_dropdown_option", True, "Select a dropdown option"),

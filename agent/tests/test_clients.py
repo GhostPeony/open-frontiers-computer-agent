@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Modified by Open Frontiers in 2026. See the top of README.md for what changed.
 
 import json
 from pathlib import Path
@@ -43,6 +44,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         for command, kwargs, route in [
             ("navigate", {"url": "https://example.com"}, "/navigation/go_to_url"),
             ("input", {"index": 4, "text": "hello"}, "/interaction/input_text"),
+            ("fill_form", {"fields": [{"index": 4, "value": "hello"}, {"index": 5, "value": True}]}, "/interaction/fill_form"),
             (
                 "select_dropdown",
                 {"index": 3, "option_index": "2"},
@@ -65,6 +67,9 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_browser_input_does_not_create_session(self):
         with self.assertRaises(ModelRetry):
             await self.clients.browser("input", text="missing index")
+        for fields in (None, []):
+            with self.assertRaises(ModelRetry):
+                await self.clients.browser("fill_form", fields=fields)
         self.assertEqual(self.requests, [])
 
     async def test_stale_session_is_not_silently_recreated(self):
@@ -75,10 +80,29 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.clients.browser_session_id, "session-1")
         self.assertEqual(len(self.requests), 2)
 
-    async def test_main_ax_browser_rejections_preserve_session_without_retry(self):
+    async def test_a_refused_element_command_goes_back_to_the_model(self):
         await self.clients.browser("init")
         for command, kwargs, status in [
             ("select_dropdown", {"index": 3, "option_index": "99"}, 422),
+            ("input", {"index": 99, "text": "x"}, 404),
+            ("fill_form", {"fields": [{"index": 99, "value": "x"}]}, 404),
+        ]:
+            with self.subTest(command=command):
+                self.status = status
+                self.response = {"detail": "private provider diagnostic"}
+                with self.assertRaises(ModelRetry) as caught:
+                    await self.clients.browser(command, **kwargs)
+                self.assertIn("did nothing", str(caught.exception))
+                self.assertNotIn("private", str(caught.exception))
+                self.assertEqual(self.clients.browser_session_id, "session-1")
+        self.status = 500  # it may have filled some fields already
+        with self.assertRaises(ServiceError) as caught:
+            await self.clients.browser("fill_form", fields=[{"index": 4, "value": "x"}])
+        self.assertTrue(caught.exception.uncertain)
+
+    async def test_main_ax_browser_rejections_preserve_session_without_retry(self):
+        await self.clients.browser("init")
+        for command, kwargs, status in [
             ("navigate", {"url": "https://example.com"}, 409),
             ("new_tab", {"url": "https://example.com"}, 409),
         ]:

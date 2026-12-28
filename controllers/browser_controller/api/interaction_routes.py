@@ -1,3 +1,4 @@
+# Modified by Open Frontiers in 2026. See the top of README.md for what changed.
 """
 Interaction API endpoints for browser use.
 """
@@ -7,7 +8,9 @@ import logging
 from core.lifespan import get_session
 from fastapi import APIRouter, HTTPException
 from models.schemas import (
+    ClickRequest,
     ElementRequest,
+    FillFormRequest,
     InputTextRequest,
     ScrollRequest,
     SelectDropdownOptionRequest,
@@ -19,14 +22,14 @@ router = APIRouter(prefix="/interaction", tags=["interaction"])
 
 
 @router.post("/click_element")
-async def click_element(request: ElementRequest):
+async def click_element(request: ClickRequest):
     """Click on an element by its index."""
     try:
         browser_use = get_session(request.session_id)
         if not browser_use:
             raise HTTPException(status_code=404, detail="Session not found")
 
-        result = await browser_use.click_element(request.index)
+        result = await browser_use.click_element(request.index, request.send_once)
         if result.error:
             raise HTTPException(status_code=result.status_code, detail=result.error)
 
@@ -60,6 +63,31 @@ async def input_text(request: InputTextRequest):
     except Exception as e:
         logger.error(f"Error inputting text: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to input text: {str(e)}")
+
+
+@router.post("/fill_form")
+async def fill_form(request: FillFormRequest):
+    """Set several form fields in one call and report what each one then holds."""
+    try:
+        browser_use = get_session(request.session_id)
+        if not browser_use:
+            raise HTTPException(status_code=404, detail="Session not found")
+
+        result = await browser_use.fill_form(
+            [(field.index, field.value) for field in request.fields]
+        )
+        if result.error:
+            raise HTTPException(status_code=result.status_code, detail=result.error)
+
+        return {"result": result.output, "screenshot": result.screenshot}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error filling form: {type(e).__name__}")
+        raise HTTPException(
+            status_code=500, detail=f"Failed to fill form: {type(e).__name__}"
+        )
 
 
 @router.post("/scroll")

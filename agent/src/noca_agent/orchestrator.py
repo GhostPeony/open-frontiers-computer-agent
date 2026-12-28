@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Modified by Open Frontiers in 2026. See the top of README.md for what changed.
 
 """One lifecycle owner for planning, async steps and short persistence commits."""
 
@@ -25,7 +26,7 @@ from .ledger import NOTE as LEDGER_NOTE, dependencies, ledger
 from .config import Settings
 from .executor import (NON_EVIDENCE_TOOLS, ExecutionResult, Observation, SubstepLimitExceeded, execute_step, needs_approval,
                        pending_approvals, screenshot_bytes)
-from .planner import Assessment, Clarification, Plan, PlanStep, assess_task, create_plan
+from .planner import Assessment, Clarification, Plan, PlanStep, assess_single_step, assess_task, create_plan, single_step_plan
 from .skill_library import catalog, verification_checks
 from .store import Store, StoreError
 
@@ -168,7 +169,16 @@ class Orchestrator:
         scale = self.settings.compatibility_for("computer_use").coordinate_scale
         if scale is not None:
             data["computer_coordinate_scale"] = scale
+        # This fork's settings count only when they are used, so tasks from before they existed can go on.
+        for section in ("planning", "forms"):
+            used = {name: value for name, value in data.pop(section).items() if value}
+            if used:
+                data[section] = used
         for model in data["models"].values():
+            if model.get("image_input") is True:
+                model.pop("image_input")
+            if not model.get("stop"):
+                model.pop("stop", None)
             if model.get("profile_model") is None:
                 model.pop("profile_model", None)
             if model.get("schema_compatibility") == "native":
@@ -728,8 +738,24 @@ class Orchestrator:
                 step.description, step.profile = old["description"], old["profile"]
                 step.skills = list(old.get("skills", []))  # Definitions saved before skills existed have none.
 
+    def _rename_retries(self, plan):
+        """Give a new try at a failed step its own id. A completed step keeps the check, so its work isn't done twice."""
+        taken, renamed = set(self.results) | {step.id for step in plan.steps}, {}
+        for step in plan.steps:
+            old = self.results.get(step.id)
+            if not step.reuse and old is not None and old.status == "failed":
+                number = 2
+                while f"{step.id}_try{number}" in taken:
+                    number += 1
+                renamed[step.id] = f"{step.id}_try{number}"
+                taken.add(renamed[step.id])
+        for step in plan.steps:
+            step.id = renamed.get(step.id, step.id)
+            step.dependencies = [renamed.get(name, name) for name in step.dependencies]
+
     def _review_replacement(self, plan):
         self._resolve_reuse(plan)
+        self._rename_retries(plan)
         invalid = self._validate_replacement(plan)
         # The orchestrator answers an unchanged recovery plan by asking the user.
         return None if invalid == "unchanged_plan" and self.reviewed_interruptions else invalid
@@ -806,7 +832,8 @@ class Orchestrator:
                 continue
             if self.needs_plan:
                 self._save("planning", self.replan_reason)
-                proposal = await create_plan(query, settings=self.settings,
+                proposal = single_step_plan(query, self.settings) if self.replan_reason == "initial_plan" else None
+                proposal = proposal or await create_plan(query, settings=self.settings,
                                              request_budget=self._remaining(), model=self.planner_model,
                                              context=self._context(), review=self._review_replacement,
                                              on_request=self._reserve_request, audit=self._audit("planner"))
@@ -825,6 +852,7 @@ class Orchestrator:
                     return
                 replacement = proposal.output
                 self._resolve_reuse(replacement)
+                self._rename_retries(replacement)
                 invalid = self._validate_replacement(replacement)
                 if invalid:
                     if invalid == "unchanged_plan" and self.reviewed_interruptions:
@@ -912,10 +940,16 @@ class Orchestrator:
             context = self._context("assessor")
             if self.assessment_feedback:
                 context["assessment_feedback"] = self.assessment_feedback
-            assessment = await assess_task(query, settings=self.settings,
-                                           request_budget=self._remaining(), context=context,
-                                           model=self.planner_model, on_request=self._reserve_request, audit=self._audit("assessment"),
-                                           images=self._evidence_images())
+            assess, known = assess_task, {}
+            if self.settings.planning.single_step_profile and len(self.plan.steps) == 1:
+                step_id = self.plan.steps[0].id
+                if observed := eligible_evidence({step_id: self.results[step_id]}).get(step_id):
+                    assess, known = assess_single_step, {"step_id": step_id, "observations": observed,
+                                                         "requirements": len(self.requirements)}
+            assessment = await assess(query, settings=self.settings, **known,
+                                      request_budget=self._remaining(), context=context,
+                                      model=self.planner_model, on_request=self._reserve_request, audit=self._audit("assessment"),
+                                      images=self._evidence_images() if self.settings.takes_images("planner") else ())
             self._save("running", "completion_assessed", model_requests=assessment.model_requests)
             if self._controls():
                 continue

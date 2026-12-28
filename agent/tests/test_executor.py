@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Modified by Open Frontiers in 2026. See the top of README.md for what changed.
 
 import asyncio
 import base64
@@ -315,6 +316,53 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         # Each try includes the SDK's one output correction; tries = 1 + OUTPUT_TRUNCATION_RETRIES.
         self.assertEqual(len(calls), 6)
         self.assertEqual([e["attempt"] for e in events if e.get("event") == "output_truncated_retry"], [1, 2])
+
+    async def test_the_same_rejected_call_ends_the_step_even_with_other_calls_between(self):
+        calls, told = [], []
+
+        def model(messages, info):
+            told.extend(p.content for p in messages[-1].parts if isinstance(getattr(p, "content", None), str))
+            calls.append(1)
+            args = {"command": "click"} if len(calls) % 2 else {"command": "content"}
+            return ModelResponse(parts=[ToolCallPart("browser", args, f"call-{len(calls)}")])
+
+        result = await self.run_step(model, profile="browser_use")
+        self.assertEqual((result.status, result.error), ("failed", "same_action_rejected_repeatedly"))
+        self.assertEqual(len(calls), 7)  # Four of the same rejected call, three others between them.
+        self.assertTrue(any("Do not send it again" in text for text in told))
+
+    async def test_filling_in_the_same_values_again_and_again_ends_the_step(self):
+        calls = []
+
+        def model(messages, info):
+            calls.append(1)
+            args = {"command": "fill_form", "fields": [{"index": 5, "value": "Ada"}]} if len(calls) % 2 else {"command": "state"}
+            return ModelResponse(parts=[ToolCallPart("browser", args, f"call-{len(calls)}")])
+
+        result = await self.run_step(model, profile="browser_use")
+        self.assertEqual((result.status, result.error), ("failed", "same_action_rejected_repeatedly"))
+        sent = [r for r in self.requests if "fill_form" in r.url.path]
+        self.assertEqual(len(sent), 2)  # A second time is allowed, because a page can clear its fields.
+
+    async def test_a_report_with_slips_still_ends_the_step(self):
+        """Through the real terminate tool: named facts, and one wrong id next to a right one."""
+        def model(messages, info):
+            seen = self.finish(messages).parts[0].args["evidence"]
+            if not seen:
+                return ModelResponse(parts=[ToolCallPart("terminal", {"command": "run", "shell_command": "ls"}, "one")])
+            return ModelResponse(parts=[ToolCallPart("terminate", {
+                "status": "completed", "conclusion": "Sent", "evidence": [*seen, "obs-wrong"], "facts": {'<|"|>sent<|"|>': "yes"}}, "end")])
+
+        result = await self.run_step(model)
+        self.assertEqual((result.status, result.model_requests), ("completed", 2))
+        self.assertEqual((result.output.facts, "obs-wrong" in result.output.evidence), (["sent: yes"], False))
+
+    def test_a_new_try_at_a_failed_step_gets_its_own_id(self):
+        from types import SimpleNamespace as N
+        from noca_agent.orchestrator import Orchestrator
+        plan = N(steps=[N(id="a", reuse=False, dependencies=[]), N(id="b", reuse=False, dependencies=["a"])])
+        Orchestrator._rename_retries(N(results={"a": N(status="failed"), "b": N(status="completed")}), plan)
+        self.assertEqual([(s.id, s.dependencies) for s in plan.steps], [("a_try2", []), ("b", ["a_try2"])])
 
     async def test_budget_counts_failed_model_attempt(self):
         def model(messages, info):

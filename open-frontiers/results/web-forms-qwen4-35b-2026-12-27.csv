@@ -1,0 +1,43 @@
+form,version,correct,times_sent,seconds,tokens,model_requests
+art-exhibition-submission-form-1,NOCA v0.0.1 with the issue 120 fix,no,1,81,107761,22
+art-exhibition-submission-form-1,OFCA,no,1,58,53727,11
+background-check-1,NOCA v0.0.1 with the issue 120 fix,yes,1,62,124924,22
+background-check-1,OFCA,yes,1,37,43410,9
+bank-account-applications-1,NOCA v0.0.1 with the issue 120 fix,yes,1,41,43480,10
+bank-account-applications-1,OFCA,yes,1,42,47024,10
+bug-report-1,NOCA v0.0.1 with the issue 120 fix,no,1,66,127430,22
+bug-report-1,OFCA,no,1,77,98454,15
+financial-planning-1,NOCA v0.0.1 with the issue 120 fix,yes,1,86,73735,13
+financial-planning-1,OFCA,yes,1,42,54389,11
+grant-applications-1,NOCA v0.0.1 with the issue 120 fix,yes,1,58,98462,16
+grant-applications-1,OFCA,yes,1,41,71104,12
+it-support-1,NOCA v0.0.1 with the issue 120 fix,yes,1,59,162957,26
+it-support-1,OFCA,yes,1,59,104891,16
+job-applications-1,NOCA v0.0.1 with the issue 120 fix,yes,1,78,77588,18
+job-applications-1,OFCA,yes,1,46,43742,8
+literary-magazine-submission-1,NOCA v0.0.1 with the issue 120 fix,yes,1,67,99100,21
+literary-magazine-submission-1,OFCA,yes,1,37,39936,8
+medical-study-form-1,NOCA v0.0.1 with the issue 120 fix,yes,1,55,86128,18
+medical-study-form-1,OFCA,yes,1,37,41791,8
+medical-study-form-2,NOCA v0.0.1 with the issue 120 fix,yes,1,42,100427,19
+medical-study-form-2,OFCA,yes,1,42,52673,10
+medical-study-form-3,NOCA v0.0.1 with the issue 120 fix,yes,1,68,109973,20
+medical-study-form-3,OFCA,yes,1,37,47121,9
+membership-application-1,NOCA v0.0.1 with the issue 120 fix,no,0,29,26624,7
+membership-application-1,OFCA,yes,1,51,101549,14
+nda-1,NOCA v0.0.1 with the issue 120 fix,yes,1,66,68964,11
+nda-1,OFCA,yes,1,37,37563,8
+patient-consent-1,NOCA v0.0.1 with the issue 120 fix,yes,1,113,169378,30
+patient-consent-1,OFCA,yes,1,41,44120,9
+patient-consent-2,NOCA v0.0.1 with the issue 120 fix,yes,1,82,158579,26
+patient-consent-2,OFCA,yes,1,41,51725,10
+patient-consent-3,NOCA v0.0.1 with the issue 120 fix,yes,1,148,197963,28
+patient-consent-3,OFCA,yes,1,33,41926,9
+person-loan-applications-1,NOCA v0.0.1 with the issue 120 fix,no,1,137,188566,33
+person-loan-applications-1,OFCA,yes,1,111,104992,18
+real-estate-rental-applications-1,NOCA v0.0.1 with the issue 120 fix,yes,1,90,217347,35
+real-estate-rental-applications-1,OFCA,yes,1,46,47297,10
+startup-funding-applications-1,NOCA v0.0.1 with the issue 120 fix,yes,1,116,214045,28
+startup-funding-applications-1,OFCA,yes,1,42,66845,12
+student-courses-1,NOCA v0.0.1 with the issue 120 fix,no,1,68,72396,15
+student-courses-1,OFCA,no,1,50,61463,13

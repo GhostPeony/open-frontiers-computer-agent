@@ -1,16 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Modified by Open Frontiers in 2026. See the top of README.md for what changed.
 
 """Concrete clients for the existing target services; no provisioning or retries."""
 
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import ssl
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, TypedDict
 from urllib.parse import quote, urlsplit
 
 import httpx2
+from pydantic import BeforeValidator, WithJsonSchema
 from pydantic_ai import ModelRetry
 
 from .config import Settings
@@ -48,6 +51,80 @@ def required(**values: Any) -> dict[str, Any]:
     if missing:
         raise ModelRetry("Required arguments: " + ", ".join(missing))
     return values
+
+
+def plain_value(value):
+    """Take 5 as "5". A form field holds text, and models often send a number as a number."""
+    if isinstance(value, list):
+        return [plain_value(item) for item in value]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return value
+    return str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
+
+
+class FormField(TypedDict):
+    # Models are told to give the number. A field's name is also taken, and the browser service looks it up.
+    index: Annotated[int | str, WithJsonSchema({"type": "integer"})]
+    value: Annotated[str | bool | list[str], BeforeValidator(plain_value)]
+
+
+def plain_index(index):
+    """Accept "[86]" and "86". Text that names no element counts as no index, and commands that need one say so."""
+    if isinstance(index, str):
+        number = index.replace('<|"|>', "").strip("'\"[] ")
+        return int(number) if number.isdecimal() else None
+    return index
+
+
+def _plain_names(value):
+    """Take the quotation marks out of names: {"'text'": "Ada"} is {"text": "Ada"}. <|"|> is one some models write as a token."""
+    if isinstance(value, list):
+        return [_plain_names(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    plain = {str(name).replace('<|"|>', "").strip("'\"[] "): _plain_names(item) for name, item in value.items()}
+    return plain if len(plain) == len(value) else value
+
+
+def plain_fields(fields):
+    """Accept the other ways small models write fields: {"5": "Ada"}, {"5": {"text": "Ada"}} and {"index": 5, "text": "Ada"}.
+
+    Only when there is one way to read them. Anything else goes on to normal validation.
+    """
+    given, fields = fields, _plain_names(fields)
+    if isinstance(fields, dict) and len(fields) == 1 and isinstance(inner := next(iter(fields.values())), list) and all(
+            isinstance(field, dict) and "index" in field for field in inner):
+        fields = inner  # {"text": [{"index": 5, "text": "Ada"}]}
+    if isinstance(fields, dict) and set(fields) in ({"index", "value"}, {"index", "text"}):
+        fields = [fields]  # One field, without the list around it.
+    if isinstance(fields, dict) and set(fields) in ({"target_id", "text"}, {"target_id", "value"}) and plain_index(fields["target_id"]) is not None:
+        return [{"index": plain_index(fields["target_id"]), "value": fields["text"] if "text" in fields else fields["value"]}]
+    if isinstance(fields, dict) and len(fields) == 2 and len(called := set(fields) & {"id", "name"}) == 1 and set(fields) & {"text", "value"}:
+        return [{"index": fields[called.pop()], "value": fields["text"] if "text" in fields else fields["value"]}]
+    if isinstance(fields, dict) and fields:
+        names = [str(name) for name in fields]
+        if not any(re.fullmatch(r"\W*\d+\W*", name) and not name.isdecimal() or name in ("", "index", "id", "name", "text", "value") for name in names):
+            # {"text": "Ada"} and {"value": "Ada"} hold one thing, so there is one way to read them.
+            return [{"index": int(name) if name.isdecimal() else name, "value": next(iter(value.values())) if isinstance(value, dict) and set(value) in ({"text"}, {"value"}) else value}
+                    for name, value in zip(names, fields.values())]
+    if isinstance(fields, list):
+        return [{"index": field["index"], "value": field["text"]} if isinstance(field, dict) and set(field) == {"index", "text"} else field
+                for field in fields]
+    return given
+
+
+# One value that runs on into the next field: Wood'},'9':{'text':'5
+_RUNS_ON = re.compile(r"""['"]\s*\}*\s*,\s*\{?\s*['"]?[\w\[\] -]{1,40}['"]\s*:\s*[\[{'"\d]""")
+
+
+def whole_fields(fields):
+    """Refuse a badly quoted answer, where one value has swallowed the fields after it. It would be typed into the form."""
+    for field in fields or []:
+        value = field["value"].replace('<|"|>', '"') if isinstance(field["value"], str) else ""
+        if _RUNS_ON.search(value):
+            raise ModelRetry(f"Nothing was filled: the value for field {field['index']} contains other fields. "
+                             'Send fields as a list, each with its own index and value: [{"index": 5, "value": "Ada"}, {"index": 6, "value": "Bea"}].')
+    return fields
 
 
 class ServiceClients:
@@ -223,6 +300,7 @@ class ServiceClients:
             "state",
             "click",
             "input",
+            "fill_form",
             "scroll",
             "scroll_to_text",
             "dropdown_options",
@@ -239,15 +317,23 @@ class ServiceClients:
             "clipboard_clear",
         ],
         url: str | None = None,
-        index: int | None = None,
+        index: Annotated[int | None, BeforeValidator(plain_index)] = None,
         text: str | None = None,
         x: int = 0,
         y: int = 500,
-        option_index: str | None = None,
+        option_index: Annotated[str | None, BeforeValidator(lambda choice: str(choice) if type(choice) is int else choice)] = None,
         target_id: str | None = None,
         download_id: str | None = None,
+        fields: Annotated[list[FormField] | None, BeforeValidator(plain_fields)] = None,
     ) -> dict:
         """Use the task's browser session. Retain download IDs and verify completion and paths.
+
+        For a form with several fields use fill_form once, not input or select_dropdown per field. Give
+        fields the index of each one from state and its value: text, an option's text, or true/false for
+        a checkbox or radio button. It answers with what every field then holds and which fields of the form
+        are still empty, with all their options. It does not press the form's button: when the task is to
+        send the form, check the answer, then click that button once. A click answered with
+        already_sent means the form went out earlier with the same details: never send it again.
 
         A download being started is not completion. State/content provide fresh page observations.
         """
@@ -262,6 +348,7 @@ class ServiceClients:
             "state": ("/state/get_current_state", {}),
             "click": ("/interaction/click_element", {}),
             "input": ("/interaction/input_text", {}),
+            "fill_form": ("/interaction/fill_form", {}),
             "scroll": ("/interaction/scroll", {"x": x, "y": y}),
             "scroll_to_text": ("/navigation/scroll_to_text", {}),
             "dropdown_options": ("/interaction/get_dropdown_options", {}),
@@ -279,6 +366,11 @@ class ServiceClients:
         if command not in routes and command not in ("init", "clipboard_read", "clipboard_clear"):
             raise ModelRetry("Unknown browser command")
         data = routes.get(command, ("", {}))[1].copy()
+        if index is None and target_id and command in ("click", "input", "dropdown_options", "select_dropdown", "copy_text", "paste"):
+            # state writes an element as [182], and small models also write "182". A tab's target_id has four characters,
+            # so a bare number of that length stays a tab.
+            if element := re.fullmatch(r"\[(\d+)\]|(\d{1,3}|\d{5,})", target_id.strip()):
+                index, target_id = int(element[1] or element[2]), None
         if command in (
             "click",
             "input",
@@ -287,7 +379,15 @@ class ServiceClients:
             "copy_text",
             "paste",
         ):
+            if command == "click" and index is None:
+                # Small models name the button: click with text or target_id "Submit". Tab and observation ids are no names.
+                index = next((name.strip() for name in (text, target_id) if name and name.strip()
+                              and not re.fullmatch(r"[0-9A-F]{4}|obs-\w+|\W*\d+\W*", name.strip())), None)
             data.update(required(index=index))
+        if command == "click" and self.settings.forms.send_once:
+            data["send_once"] = True
+        if command == "fill_form":
+            data.update(required(fields=whole_fields(fields) or None))
         if command in ("input", "scroll_to_text"):
             data.update(required(text=text))
         if command == "select_dropdown":
@@ -330,9 +430,26 @@ class ServiceClients:
                 "download_progress",
                 "downloads",
             )
-            result = await self.request(
-                "browser", "POST", routes[command][0], data=data, mutating=not readonly
-            )
+            try:
+                result = await self.request(
+                    "browser", "POST", routes[command][0], data=data, mutating=not readonly
+                )
+            except ServiceError as error:
+                # For commands on an element, the controller answers 404 or 422 before it acts.
+                # A text search that finds nothing answers 500 and changes nothing either.
+                refused = (error.code in ("service_http_404", "service_http_422")
+                           and command in ("click", "input", "fill_form", "select_dropdown", "dropdown_options", "copy_text", "paste"))
+                if refused or (command == "scroll_to_text" and error.code == "service_http_500"):
+                    hint = {
+                        "copy_text": "The element is missing or has no text. Use state to read a field's value.",
+                        "select_dropdown": ("Either that is not one of its choices, or the element is not a dropdown menu. fill_form works for menus and "
+                                            "radio buttons alike: give it the element's index and the text of the choice."),
+                        "dropdown_options": ("The element is not a dropdown menu, or its index is old. For radio buttons use fill_form: "
+                                             "give it the index and the text of the choice."),
+                        "scroll_to_text": "The text was not found on the page.",
+                    }.get(command, "The element is missing. Use state to get current indices.")
+                    raise ModelRetry(f"{command} did nothing. {hint}") from None
+                raise
         if command == "cleanup":
             self.browser_session_id = None
         return {"session_id": session, **result}

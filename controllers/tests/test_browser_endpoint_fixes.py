@@ -1,3 +1,4 @@
+# Modified by Open Frontiers in 2026. See the top of README.md for what changed.
 """Run browser regressions in isolation from other services' top-level imports."""
 import subprocess
 import sys
@@ -67,7 +68,8 @@ async def exercise():
         try:
             for download, partial in (('noca-probe.txt', False), ('x.crdownload', True), (None, True)):
                 current = browser_for(download)
-                service = SimpleNamespace(lock=asyncio.Lock(), session_id='s', _ensure_browser=AsyncMock(return_value=current))
+                service = SimpleNamespace(lock=asyncio.Lock(), session_id='s', _ensure_browser=AsyncMock(return_value=current),
+                    _about_to_send=AsyncMock(return_value=None), _nothing_filled_in=AsyncMock(return_value=False))
                 result = await BrowserUseUtil.click_element(service, 5)
                 if partial:
                     # No completed download: the timeout is still an error.
@@ -111,10 +113,10 @@ async def exercise():
 
     browser = SimpleNamespace(get_dom_element_by_index=AsyncMock(return_value=None))
     service = SimpleNamespace(lock=asyncio.Lock(), session_id=ids[0], _ensure_browser=AsyncMock(return_value=browser))
-    service.click_element = lambda index: BrowserUseUtil.click_element(service, index)
+    service.click_element = lambda index, send_once: BrowserUseUtil.click_element(service, index, send_once)
     interaction_routes.get_session = lambda session_id: service
     try:
-        await interaction_routes.click_element(SimpleNamespace(session_id=ids[0], index=99999))
+        await interaction_routes.click_element(SimpleNamespace(session_id=ids[0], index=99999, send_once=False))
     except HTTPException as error:
         assert error.status_code == 404, (error.status_code, error.detail)
     else:
@@ -143,16 +145,16 @@ async def exercise():
         module.NavigateToUrlEvent = lambda url: SimpleNamespace(event_result=fail)
         try:
             browser = SimpleNamespace(event_bus=SimpleNamespace(dispatch=AsyncMock()))
-            service = SimpleNamespace(lock=asyncio.Lock(), _ensure_browser=AsyncMock(return_value=browser))
+            service = SimpleNamespace(lock=asyncio.Lock(), _ensure_browser=AsyncMock(return_value=browser), reopened=set(), sent_forms=[])
             result = await BrowserUseUtil.go_to_url(service, "not a url")
         finally:
             module.NavigateToUrlEvent = original
         assert result.status_code == expected and result.error, (message, result)
-    service = SimpleNamespace(lock=asyncio.Lock(), _ensure_browser=AsyncMock())
+    service = SimpleNamespace(lock=asyncio.Lock(), _ensure_browser=AsyncMock(), reopened=set(), sent_forms=[])
     assert (await BrowserUseUtil.go_to_url(service, "")).status_code == 422
     # A ValueError while starting the browser (say, a bad CDP port) is the service's fault.
     service = SimpleNamespace(lock=asyncio.Lock(),
-        _ensure_browser=AsyncMock(side_effect=ValueError("Port could not be cast to integer value")))
+        _ensure_browser=AsyncMock(side_effect=ValueError("Port could not be cast to integer value")), reopened=set(), sent_forms=[])
     assert (await BrowserUseUtil.go_to_url(service, "https://example.com")).status_code == 500
 asyncio.run(exercise())
 '''
@@ -184,7 +186,8 @@ async def exercise():
                 attributes={"download": "", "href": "download.txt"}, node_name="a")))
         service = SimpleNamespace(
             session_id="test", lock=asyncio.Lock(), active_downloads={},
-            _ensure_browser=AsyncMock(return_value=browser), _perform_download_click=click)
+            _ensure_browser=AsyncMock(return_value=browser), _perform_download_click=click,
+            _about_to_send=AsyncMock(return_value=None), _nothing_filled_in=AsyncMock(return_value=False))
         service._handle_download_async = lambda *args: BrowserUseUtil._handle_download_async(service, *args)
         result = await BrowserUseUtil.click_element(service, 1)
         assert not result.error, result.error
@@ -283,7 +286,8 @@ async def exercise():
     browser = SimpleNamespace(event_bus=SimpleNamespace(dispatch=AsyncMock()),
         get_dom_element_by_index=AsyncMock(return_value=object()),
         _downloads_watchdog=None, downloaded_files=[])
-    service = SimpleNamespace(lock=asyncio.Lock(), _ensure_browser=AsyncMock(return_value=browser), active_downloads={})
+    service = SimpleNamespace(lock=asyncio.Lock(), _ensure_browser=AsyncMock(return_value=browser), active_downloads={},
+        reopened=set(), sent_forms=[])
     with patch.object(module, "GetDropdownOptionsEvent", return_value=options), patch.object(module, "SelectDropdownOptionEvent", return_value=selected) as select:
         result = await module.BrowserUseUtil.get_dropdown_options(service, 3)
         assert result.output == data and not result.error

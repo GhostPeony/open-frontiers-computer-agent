@@ -1,3 +1,4 @@
+<!-- Modified by Open Frontiers in 2026. See the top of the main README.md for what changed. -->
 # NOCA CLI operator handbook
 
 The handbook uses Fern 5.168.0. Pages are MDX in `docs/`, navigation is in `docs/index.yml`, media is in `assets/`, and hosting/theme settings are in `fern/`. The CLI guide is the first entry under Using NOCA; the generated command catalogue is under Reference.
@@ -17,12 +18,7 @@ npm install -g pnpm@10.11.0
 
 ## Demo media
 
-After installing Git LFS, hydrate the demo from the repository root:
-
-```bash
-git lfs install --local
-git lfs pull --include="hosted_docs/assets/videos/noca.mp4"
-```
+The demo video is not included in this fork. Watch it in [NVIDIA's repository](https://github.com/NVIDIA/NOCA/blob/v0.0.2/hosted_docs/assets/videos/noca.mp4).
 
 ## Local preview
 

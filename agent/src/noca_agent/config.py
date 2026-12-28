@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Modified by Open Frontiers in 2026. See the top of README.md for what changed.
 
 """Explicit TOML/environment configuration; no discovery or network requests."""
 
@@ -96,6 +97,11 @@ class ModelSettings(SettingsModel):
     # Stream chat requests and assemble the response. Some gateways cut off a non-streamed request
     # after a few minutes, which long thinking can exceed; a streamed response stays open.
     stream: bool = False
+    # False for a model that only reads text. Screenshots are still saved, but not sent to it.
+    image_input: bool = True
+    # Text that ends an answer. Some small models finish a tool call and go on to make up its result, and the
+    # server then refuses the whole answer. For llama.cpp and Gemma 4 style models: stop = ["<tool_call|>"]
+    stop: list[str] = Field(default_factory=list, max_length=4)
     # Optional, per-role escape hatches for custom deployments. Unset values
     # are resolved at use time so they never follow a remapped router alias.
     coordinate_scale: Annotated[int, Field(gt=0, le=1_000_000)] | Literal["pixels"] | None = _compatibility_override()
@@ -237,6 +243,19 @@ class Limits(SettingsModel):
         return min(threshold, window_threshold) if threshold is not None else window_threshold
 
 
+class PlanningSettings(SettingsModel):
+    # For tasks that are one piece of work, such as one web form: start with a single step that holds the
+    # request word for word, instead of asking the model for a plan. Small models lose or change details
+    # when they write the request again. A later plan, after a step failed, still comes from the model.
+    single_step_profile: Literal["computer_use", "browser_use", "terminal_use"] | None = None
+
+
+class FormSettings(SettingsModel):
+    # Send each form at most once per task, also when a later attempt has other values for it. A form the site itself
+    # shows again, with an error, can still be corrected. Leave it off when a task enters several records in one form.
+    send_once: bool = False
+
+
 class SkillSettings(SettingsModel):
     # Executors see the packaged skill catalog and load skills on demand.
     enabled: bool = True
@@ -368,12 +387,20 @@ class Settings(SettingsModel):
     services: ServiceSettings = Field(default_factory=ServiceSettings)
     parser: ParserSettings = Field(default_factory=ParserSettings)
     limits: Limits = Field(default_factory=Limits)
+    planning: PlanningSettings = Field(default_factory=PlanningSettings)
+    forms: FormSettings = Field(default_factory=FormSettings)
     skills: SkillSettings = Field(default_factory=SkillSettings)
     transfer: TransferSettings = Field(default_factory=TransferSettings)
     mcp: MCPSettings = Field(default_factory=MCPSettings)
     state_dir: Path = Field(default_factory=lambda: Path.home() / ".noca-agent")
     # Only inspection needs inactive bindings. They must not affect resumable task fingerprints.
     _inactive_overrides: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    def takes_images(self, role: str) -> bool:
+        try:
+            return self.model_for(role).image_input
+        except ConfigurationError:  # An injected model needs no configured role.
+            return True
 
     def model_settings(self) -> dict:
         """Return just the selected models and tool behavior, never credentials or endpoints."""

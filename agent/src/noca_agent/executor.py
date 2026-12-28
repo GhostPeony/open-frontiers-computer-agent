@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Modified by Open Frontiers in 2026. See the top of README.md for what changed.
 
 """One Pydantic AI step executor; task lifecycle and persistence belong to callers."""
 
@@ -15,13 +16,13 @@ import json
 import mimetypes
 import platform
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx2
 from openai import AsyncOpenAI, APITimeoutError
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from pydantic import BeforeValidator, BaseModel, Field, TypeAdapter, ValidationError
 from pydantic_ai import (
     Agent,
     ApprovalRequired,
@@ -231,6 +232,15 @@ class StepOutput(BaseModel):
     facts: list[str] = Field(default_factory=list)
 
 
+def named_facts(facts):
+    """Accept one string or {"name": "value"}. Refusing a report over its form fails the step, and its work is then done twice."""
+    if isinstance(facts, str):
+        return [facts]
+    if isinstance(facts, dict):
+        return [f"{str(name).replace('<|"|>', '')}: {value}" for name, value in facts.items()]
+    return facts
+
+
 @dataclass
 class Observation:
     id: str
@@ -377,6 +387,8 @@ async def configured_model(settings: ModelSettings, timeout: float, *, transport
             model_settings["openai_reasoning_effort"] = settings.reasoning_effort
         if settings.temperature is not None:
             model_settings["temperature"] = settings.temperature
+        if settings.stop:
+            model_settings["stop_sequences"] = list(settings.stop)
         compat = compatibility(settings)
         if compat.parallel_tool_calls is not None:
             model_settings["parallel_tool_calls"] = compat.parallel_tool_calls
@@ -404,6 +416,14 @@ async def configured_model(settings: ModelSettings, timeout: float, *, transport
             )
         finally:
             await client.close()
+
+
+# The step ends when one call was rejected this often, whatever came in between.
+MAX_SAME_REJECTION = 4
+
+
+class _RepeatedFill(Exception):
+    """The model sent the same fill_form call again and again."""
 
 
 class _RunHooks(AuditHooks):
@@ -439,6 +459,10 @@ class _RunHooks(AuditHooks):
         self.approval_required = approval_required
         self.approval_pending = False
         self.on_request = on_request
+        self.text_only = False
+        self.rejected: dict[str, int] = {}
+        # The latest fill_form call, and how often it ran with nothing but reading in between.
+        self.last_fill: tuple[str | None, int] = (None, 0)
 
     async def after_model_request(self, ctx, *, request_context, response):
         self.approval_pending = False
@@ -533,11 +557,42 @@ class _RunHooks(AuditHooks):
 
     async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
         try:
-            return await handler(args)
-        except ToolRetryError:
+            self._check_repeated_fill(call.tool_name, args)
+            result = await handler(args)
+            self._note_fill(call.tool_name, args)
+            return result
+        except (ToolRetryError, _RepeatedFill) as refused:
             # ModelRetry rejects a call before dispatch; nothing remains to reconcile.
             self.in_flight, self.last_tool_error = None, None
+            # Other calls in between reset the retry count, so a model can go round in circles for a long time.
+            same = json.dumps([call.tool_name, args], sort_keys=True, default=str)
+            self.rejected[same] = self.rejected.get(same, 0) + 1
+            if self.rejected[same] >= MAX_SAME_REJECTION:
+                raise ServiceError("same_action_rejected_repeatedly", uncertain=False) from None
+            if isinstance(refused, _RepeatedFill):
+                raise ModelRetry("These fields already hold these values, so this was not done again. Go on with what is still missing: "
+                                 "call fill_form with only those fields, or press the form's button if nothing is missing.") from None
+            if self.rejected[same] > 1:
+                raise ModelRetry(f"This exact {call.tool_name} call was already rejected. Do not send it "
+                                 "again: use another command, or other arguments.") from None
             raise
+
+    def _check_repeated_fill(self, tool, args):
+        # Once more is fine, because a page can clear its fields.
+        if self.last_fill[1] >= 2 and self.last_fill[0] == self._fill_key(tool, args):
+            raise _RepeatedFill
+
+    def _note_fill(self, tool, args):
+        if key := self._fill_key(tool, args):
+            self.last_fill = (key, self.last_fill[1] + 1 if key == self.last_fill[0] else 1)
+        elif tool != "wait" and not read_only_call(tool, args):
+            self.last_fill = (None, 0)
+
+    @staticmethod
+    def _fill_key(tool, args):
+        if tool != "browser" or args.get("command") != "fill_form":
+            return None
+        return json.dumps(args, sort_keys=True, default=str)
 
     def _read_failure(self, call, code: str) -> ModelRetry:
         self.last_tool_error = code
@@ -688,6 +743,12 @@ class _RunHooks(AuditHooks):
             content["image_count"] = len(images)  # Indexes for inspect_image and zoom_screenshot.
         if wrapper is not None:
             return wrapper
+        if images and self.text_only:
+            content["note"] = "The screenshot was saved but not shown, because this model reads text only. Use the text here."
+            images = []
+        if images and call.tool_name == "browser" and args.get("command") == "fill_form":
+            content["check"] = ("The picture shows the form as it is now. Before you submit, compare every field with the task: "
+                                "correct what differs, and empty what the task gives no value for.")
         return ToolReturn(content, content=images or None)
 
 
@@ -815,6 +876,7 @@ async def execute_step(
     hooks = _RunHooks(limit, workspace.resolve() / "artifacts", clients, cancel, approval_required,
                       on_request, on_substep, substeps, substep_limit, audit, before_prediction, retry,
                       budget_notice)
+    hooks.text_only = not settings.takes_images(profile)
     hooks.compatibility = compat
     hooks.repair_json_arguments = compat.repair_json_arguments
     hooks.observations = list(observations or [])
@@ -890,7 +952,8 @@ async def execute_step(
 
     async def terminate(
         status: Literal["completed", "failed"], conclusion: str, evidence: list[str],
-        state: str = "", facts: list[str] | None = None,
+        state: str = "",
+        facts: Annotated[list[str] | None, BeforeValidator(named_facts)] = None,
     ) -> StepOutput:
         """End this step, not the task. Report failures honestly.
 
@@ -910,6 +973,8 @@ async def execute_step(
             raise ModelRetry("step_details and load_capability return history or skill instructions, which are not "
                              "this step's evidence. Gather a fresh observation of the target and cite that.")
         known = {o.id for o in hooks.observations}
+        # A long id with a slip in it is dropped if a right one is cited too. Nothing unknown is ever kept as evidence.
+        evidence = [item for item in evidence if item in known] or evidence
         if any(item not in known for item in evidence):
             raise ModelRetry("Evidence must contain exact observation IDs only, without explanations. "
                              "Put explanations in conclusion. Valid IDs: " + json.dumps(sorted(known)))

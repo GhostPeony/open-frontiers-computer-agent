@@ -1,3 +1,4 @@
+<!-- Modified by Open Frontiers in 2026. See the top of README.md for what changed. -->
 # Browser controller
 
 The browser controller serves HTTPS on port 8001. FastAPI route modules call `BrowserUseUtil`, which wraps `browser_use.Browser`, browser-use events, and CDP. Browser executable provisioning is separate from the controller package. Browser sessions are in-memory API objects; creating one does not itself prove Chromium is connected and ready.
@@ -110,6 +111,14 @@ First navigate with `/navigation/go_to_url`, then inspect `/state/get_current_st
 ```
 
 Send that body to `/interaction/input_text`. The index is neither an accessibility reference from the computer service nor an absolute screen coordinate. Navigation, tab changes, and DOM changes can invalidate an index; refresh state before selecting another element.
+
+To fill a form, send every field at once to `/interaction/fill_form`:
+
+```json
+{"session_id":"<session-id>","fields":[{"index":7,"value":"Ada"},{"index":9,"value":"Virginia"},{"index":12,"value":true}]}
+```
+
+A value is text, an option's text, a list of them for a multiple choice, or `true`/`false` for a checkbox or radio button. A missing or repeated index is refused (404 or 422) before anything is filled. Otherwise the answer lists each field with its name, the value it holds after all fields were set, and what went wrong if it does not hold the one given. Fields of the same form that are still empty are listed in `left_empty` with their index and options, because state shortens long lists of options. The route never submits. A click on a form's submit button is refused with `already_sent` when this session already sent that page's form with the same details. A new or changed value goes through. Forms that use `method=get`, and buttons that are not a form's submit button, are not checked.
 
 The controller dispatches browser-use events for navigation, clicks, text entry, scrolls, dropdown selection, refresh, and tab closure. Tab operations use `target_id`. Dropdown selection takes `option_index` as a string. Scrolling takes `x` and `y` deltas; the request defaults are `0` and `500`.
 
@@ -360,6 +369,7 @@ Session lookup failures return HTTP 404. Route handlers translate `BrowserOpsRes
 | POST | `/download/get_progress` | Get the progress of a specific download. |
 | POST | `/interaction/click_element` | Click on an element by its index. |
 | POST | `/interaction/input_text` | Input text into an element by its index. |
+| POST | `/interaction/fill_form` | Set several form fields in one call and report what each one then holds. |
 | POST | `/interaction/scroll` | Scroll the page by specified amount. |
 | POST | `/interaction/get_dropdown_options` | Get dropdown options for an element by its index. |
 | POST | `/interaction/select_dropdown_option` | Select a dropdown option by index. |

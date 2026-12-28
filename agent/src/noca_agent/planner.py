@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Modified by Open Frontiers in 2026. See the top of README.md for what changed.
 
 """Typed planning proposals; activation and task lifecycle belong to the orchestrator."""
 
@@ -15,8 +16,8 @@ from graphlib import CycleError, TopologicalSorter
 from typing import Annotated, Callable, Literal
 
 from openai import APITimeoutError
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
-from pydantic_ai import Agent, BinaryContent, ToolOutput, UsageLimits
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator, field_validator
+from pydantic_ai import Agent, BinaryContent, NativeOutput, ToolOutput, UsageLimits
 from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.models import Model
 
@@ -60,6 +61,42 @@ class Plan(BaseModel):
 
     steps: list[PlanStep] = Field(min_length=1)
     requirements: list[Nonblank] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def repair_form(cls, data):
+        """Fix slips in how a plan is written, so a small model isn't asked to write it all again.
+
+        Each rewrite is another chance to change a name or drop a value. Nothing the model said is lost,
+        apart from the names of skills that don't exist.
+        """
+        if not isinstance(data, dict) or not isinstance(data.get("steps"), list):
+            return data
+        steps = [dict(step) if isinstance(step, dict) else step for step in data["steps"]]
+        if not all(isinstance(step, dict) for step in steps):
+            return data
+        known = load_library() if any(step.get("skills") for step in steps) else {}
+        used, unnamed = {step.get("id") for step in steps}, all("id" not in step for step in steps)
+        for number, step in enumerate(steps, 1):
+            inner = step.get("steps")
+            if isinstance(inner, list) and isinstance(step.get("description"), str) and all(
+                    isinstance(part, dict) and isinstance(part.get("description"), str)
+                    and part.get("profile") in (None, step.get("profile")) and "steps" not in part for part in inner):
+                step["description"] = "\n".join([step["description"], *("- " + part["description"] for part in inner)])
+                del step["steps"]
+            if "id" not in step and not step.get("reuse"):
+                name = f"step_{number}"
+                while name in used:
+                    name += "_new"
+                used.add(name)
+                step["id"] = name
+            if isinstance(step.get("skills"), list):
+                step["skills"] = [skill for skill in step["skills"] if skill in known]
+        if unnamed and not any(step.get("dependencies") or step.get("reuse") for step in steps):
+            # Steps without names could not say what they depend on. They were written in order.
+            for before, step in zip(steps, steps[1:]):
+                step["dependencies"] = [before["id"]]
+        return {**data, "steps": steps}
 
     @model_validator(mode="after")
     def valid_graph(self) -> Plan:
@@ -109,6 +146,19 @@ class Assessment(BaseModel):
     model_config = ConfigDict(extra="forbid")
     conclusion: Nonblank
     requirements: list[RequirementOutcome] = Field(min_length=1)
+
+
+class Verdict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["satisfied", "unmet", "unknown"]
+    reason: str  # Not Nonblank: vLLM refuses a request whose answer format holds a text pattern it can't compile.
+
+    @field_validator("reason")
+    @classmethod
+    def says_something(cls, reason):
+        if not reason.strip():
+            raise ValueError("Give a reason")
+        return reason
 
 
 _LEAKED_PARAMETER = re.compile(r'\s*<parameter name="([^"]+)">')
@@ -386,6 +436,14 @@ async def create_plan(
     )
 
 
+def single_step_plan(query: str, settings: Settings) -> PlanningResult | None:
+    """The whole request as one step, unchanged and without a model request, if the settings ask for it."""
+    profile = settings.planning.single_step_profile
+    if profile is None:
+        return None
+    return PlanningResult(Plan(steps=[PlanStep(id="step_1", description=query, profile=profile)], requirements=[query]), None, 0)
+
+
 async def assess_task(query: str, *, settings: Settings, request_budget: int | None,
                       context: dict, model: Model | None = None, on_request=None, audit=None,
                       images=()) -> PlanningResult:
@@ -463,6 +521,35 @@ You cannot execute tools or declare the task successful. Ask a concrete question
 only when an answer is needed to resolve ambiguity.""",
         context=context, on_request=on_request, audit=audit, images=images,
     )
+
+
+async def assess_single_step(query: str, *, step_id: str, observations: list[str], requirements: int, settings: Settings,
+                             request_budget: int | None, context: dict, model: Model | None = None, on_request=None,
+                             audit=None, images=()) -> PlanningResult:
+    """The same check for a task that was one step, with a much smaller answer.
+
+    The model still judges whether the request was met. Code fills in what it already knows: the
+    requirement IDs, and that the evidence is that one step's observations.
+    """
+    result = await _propose(
+        query, settings=settings, request_budget=request_budget, model=model,
+        # As plain JSON the server can hold the model to the format, and the answer ends when the JSON does.
+        output_types=NativeOutput(Verdict, name="verdict"),
+        instructions="""Decide whether the user's request was carried out. Judge by what the observations returned, not by
+the step's own conclusion. Compare the values the page ended up with against the request: each one in the right field, none
+missing, none that the request does not give. Answer with status and reason only.
+status: satisfied when the observations show all of it was done; unmet when they show something is wrong or missing;
+unknown when they do not show it.
+reason: one or two sentences for the user saying what was done, or what is wrong.""",
+        context=context, on_request=on_request, audit=audit, images=images,
+    )
+    if not isinstance(result.output, Verdict):
+        return result
+    verdict = result.output
+    evidence = [Evidence(step_id=step_id, observation_id=item) for item in observations]
+    return PlanningResult(Assessment(conclusion=verdict.reason, requirements=[
+        RequirementOutcome(requirement_id=f"r{number + 1}", status=verdict.status, reason=verdict.reason, evidence=evidence)
+        for number in range(requirements)]), None, result.model_requests)
 
 
 def _prompt(query, context, images=()):

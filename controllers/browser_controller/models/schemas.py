@@ -1,10 +1,11 @@
+# Modified by Open Frontiers in 2026. See the top of README.md for what changed.
 """
 Pydantic models for browser use request validation and response schemas.
 """
 
-from typing import List, Optional
+from typing import Annotated, List, Optional, Union
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictBool, StrictStr
 
 
 class URLRequest(BaseModel):
@@ -23,6 +24,13 @@ class SessionResponse(BaseModel):
 class ElementRequest(BaseModel):
     session_id: str
     index: int
+
+
+class ClickRequest(ElementRequest):
+    # A button's or link's text is looked up on the page, and only used if it fits one.
+    index: Union[int, Annotated[str, Field(min_length=1, max_length=200)]]
+    # Refuse a form that was sent before and then opened again.
+    send_once: bool = False
 
 
 class InputTextRequest(BaseModel):
@@ -55,6 +63,17 @@ class SelectDropdownOptionRequest(BaseModel):
     session_id: str
     index: int
     option_index: str
+
+
+class FormFieldValue(BaseModel):
+    # A name is looked up on the page, and only used if it fits one field.
+    index: Union[int, Annotated[str, Field(min_length=1, max_length=200)]]
+    value: Union[StrictBool, StrictStr, List[StrictStr]]
+
+
+class FillFormRequest(BaseModel):
+    session_id: str
+    fields: List[FormFieldValue] = Field(min_length=1, max_length=100)
 
 
 class NewTabRequest(BaseModel):

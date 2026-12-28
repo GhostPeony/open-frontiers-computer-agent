@@ -1,8 +1,11 @@
+# Modified by Open Frontiers in 2026. See the top of README.md for what changed.
 """
 Browser service for handling browser operations.
 """
 
 import asyncio
+import re
+import hashlib
 import json
 import logging
 import os
@@ -32,8 +35,11 @@ from bs4 import BeautifulSoup
 from cleantext import clean
 from core.config import config
 from pydantic import BaseModel, Field
+from services.form_fill import CALLED, ABOUT_TO_SEND, FILLED_IN, EMPTY_FIELD, READ_FIELD, SET_FIELD
 
 logger = logging.getLogger(__name__)
+# How long one form field may take to be set or read.
+FIELD_SECONDS = 5.0
 _global_cdp_tab_lock: Optional[asyncio.Lock] = None
 _global_chromium_start_lock: Optional[asyncio.Lock] = None
 
@@ -148,6 +154,12 @@ class BrowserUseUtil(BaseModel):
     session_target_id: Optional[str] = Field(
         default=None, description="Dedicated tab target for this API session"
     )
+    sent_forms: list = Field(
+        default_factory=list, description="Page and hashed values of every form this session sent"
+    )
+
+    reopened: set = Field(default_factory=set, description="Pages whose form was sent and that were navigated away from or opened again")
+    asked_about: set = Field(default_factory=set, description="Hashes of the values an agent was already asked about")
 
     class Config:
         arbitrary_types_allowed = True
@@ -429,6 +441,7 @@ class BrowserUseUtil(BaseModel):
 
     async def go_to_url(self, url: str) -> BrowserOpsResult:
         async with self.lock:
+            self.reopened.update(page for page, _ in self.sent_forms)
             if not url:
                 return BrowserOpsResult(status_code=422, error="URL is required")
             try:
@@ -451,6 +464,7 @@ class BrowserUseUtil(BaseModel):
 
     async def go_back(self) -> BrowserOpsResult:
         async with self.lock:
+            self.reopened.update(page for page, _ in self.sent_forms)
             try:
                 browser = await self._ensure_browser()
                 go_back_event = GoBackEvent()
@@ -463,6 +477,7 @@ class BrowserUseUtil(BaseModel):
 
     async def refresh(self) -> BrowserOpsResult:
         async with self.lock:
+            self.reopened.update(page for page, _ in self.sent_forms)
             try:
                 browser = await self._ensure_browser()
                 refresh_event = RefreshEvent()
@@ -543,10 +558,16 @@ class BrowserUseUtil(BaseModel):
             f"Download {download_id} timed out without an observed file"
         )
 
-    async def click_element(self, index: int) -> BrowserOpsResult:
+    async def click_element(self, index: int | str, send_once: bool = False) -> BrowserOpsResult:
         async with self.lock:
             try:
                 browser = await self._ensure_browser()
+                if isinstance(index, str):
+                    found, there = await self._by_name(browser, [index], button=True)
+                    if index not in found:
+                        return BrowserOpsResult(output={"clicked": False, "message": f"Not pressed: no single button or link is called {index[:60]}."
+                                                                                     f" Use the number. Here: {there or 'none, use state'}"})
+                    index = found[index]
                 element = await browser.get_dom_element_by_index(index)
 
                 if not element:
@@ -554,6 +575,36 @@ class BrowserUseUtil(BaseModel):
                         status_code=404,
                         error=f"Element with index {index} not found"
                     )
+
+                form = await self._about_to_send(browser, element)
+                if await self._nothing_filled_in(browser, element):
+                    return BrowserOpsResult(output={
+                        "clicked": False, "nothing_filled_in": True,
+                        "message": "Not pressed yet: nothing in this form is filled in, so an empty form would be sent."
+                                   " Fill in what the task gives first, with fill_form. fields takes the number of each field and its value.",
+                    })
+                if form and send_once and form["page"] in self.reopened:
+                    # A site that refuses a form shows it again by itself. Opening it again is starting over.
+                    return BrowserOpsResult(output={
+                        "clicked": False, "already_sent": True,
+                        "message": "Not pressed: this form was already sent once in this task, and may be sent only once, even with other values."
+                                   " Do not open it, fill it in or send it again. Finish now, and report what was sent and"
+                                   " anything in it that was wrong, so a person can decide.",
+                    })
+                if form and self._already_sent(form):
+                    return BrowserOpsResult(output={
+                        "clicked": False, "already_sent": True,
+                        "message": "Not pressed: this form was already sent with these details, and sending it again could create a duplicate."
+                                   " Do not fill it in or send it again. If the page confirmed it, sending is done."
+                                   " If not, report that the outcome is unclear so a person can check.",
+                    })
+                if form and self._adds_to_sent(form):
+                    return BrowserOpsResult(output={
+                        "clicked": False, "maybe_already_sent": True,
+                        "message": "Not pressed yet: this form was already sent with the same details, and this one only adds to them."
+                                   " If the page confirmed the first one, do not send another: sending is done."
+                                   " Press the button again only if the page said the first one was not accepted.",
+                    })
 
                 # Check if the element might trigger a download by examining its attributes
                 # We can get element info from the DOM element directly
@@ -624,8 +675,8 @@ class BrowserUseUtil(BaseModel):
                     # Regular click without download
                     downloads_before = _download_snapshot(browser)
                     click_event = ClickElementEvent(node=element)
-                    await browser.event_bus.dispatch(click_event)
                     try:
+                        await browser.event_bus.dispatch(click_event)
                         result = await click_event.event_result(raise_if_any=True, raise_if_none=False)
                     except TimeoutError:
                         # browser-use 0.11 can finish a link download without waking the
@@ -636,6 +687,10 @@ class BrowserUseUtil(BaseModel):
                         return BrowserOpsResult(
                             output=f"Clicked element with index {index} - Downloaded file to {new_files[0]}"
                         )
+                    finally:
+                        # Also after an error: a click that seemed to fail may still have sent the form.
+                        if form:
+                            await self._note_sent(form)
 
                     output = f"Clicked element with index {index}"
                     # Check if the event result indicates a download occurred anyway
@@ -835,6 +890,218 @@ class BrowserUseUtil(BaseModel):
             except Exception as e:
                 return BrowserOpsResult(error=str(e))
 
+    async def _by_name(self, browser, wanted: list[str], button: bool) -> tuple[dict[str, int], str]:
+        """The index for each name that fits exactly one field (or button), and a list of what the page has instead."""
+        def same(name):
+            return re.sub(r"[\W_]+", "", name).casefold()
+
+        async def look(index, node):
+            return index, await self._call_on(await self._resolve_element(browser, node), CALLED)
+
+        tags = ("button", "a", "input", "div", "span") if button else ("input", "select", "textarea")
+        nodes = [(index, node) for index, node in (browser._cached_selector_map or {}).items() if str(node.node_name).lower() in tags]
+        try:
+            looked = await asyncio.wait_for(asyncio.gather(*(look(*node) for node in nodes[:200]), return_exceptions=True), FIELD_SECONDS)
+        except asyncio.TimeoutError:
+            looked = []
+        there = [(index, about) for index, about in (one for one in looked if not isinstance(one, BaseException))
+                 if about.get("ok") and about.get("button") is button and about.get("names")]
+        found = {}
+        for name in wanted:
+            fits = {}
+            for index, about in there:
+                if same(name) and same(name) in map(same, about["names"]):
+                    # The buttons of a radio group share a name, and any of them stands for the group.
+                    fits.setdefault(about.get("group") or index, index)
+            if len(fits) == 1:
+                found[name] = next(iter(fits.values()))
+        return found, ", ".join(f"[{index}] {about['names'][0][:60]}" for index, about in there[:60])
+
+    async def fill_form(self, fields: list[tuple[int | str, Any]]) -> BrowserOpsResult:
+        """Set every field, then read all of them back, so later changes to earlier fields show.
+
+        Bad indices are refused before anything is set. After that every outcome is reported
+        per field, because some fields may already have changed. Nothing is ever submitted.
+        """
+        async with self.lock:
+            if names := [name for name, _ in fields if isinstance(name, str)]:
+                found, there = await self._by_name(await self._ensure_browser(), names, button=False)
+                if unknown := [name[:60] for name in names if name not in found]:
+                    return BrowserOpsResult(output={"message": f"Nothing was filled: no single field is called {', '.join(unknown)}."
+                                                               f" Use the numbers. Fields here: {there or 'none, use state'}", "fields": []})
+                fields = [(found.get(name, name) if isinstance(name, str) else name, value) for name, value in fields]
+            indices = [index for index, _ in fields]
+            if len(set(indices)) != len(indices):
+                return BrowserOpsResult(status_code=422, error="An index was given twice; nothing was filled")
+            handles = {}
+            try:
+                browser = await self._ensure_browser()
+                elements = {index: await browser.get_dom_element_by_index(index) for index in indices}
+                if missing := [index for index in indices if not elements[index]]:
+                    return BrowserOpsResult(status_code=404, error=f"Elements {missing} not found; nothing was filled")
+                for index, element in elements.items():
+                    handles[index] = await self._resolve_element(browser, element)
+            except Exception as e:
+                # Reading the page changes nothing, so the caller can take new indices and repeat.
+                logger.warning("fill_form could not resolve its fields: %s", type(e).__name__)
+                return BrowserOpsResult(status_code=404, error="The page changed; nothing was filled")
+
+            reports = {index: await self._call_on(handles[index], SET_FIELD, value) for index, value in fields}
+            final = {}
+            for index, value in fields:
+                now = await self._call_on(handles[index], READ_FIELD)
+                if reports[index]["ok"] and now["ok"] and now["value"] != reports[index]["value"]:
+                    # Another field's script changed this one. Set it once more, now that the rest is in.
+                    reports[index] = await self._call_on(handles[index], SET_FIELD, value)
+            for index in indices:
+                now = await self._call_on(handles[index], READ_FIELD)
+                was = reports[index]
+                changed = was["ok"] and now["ok"] and now["value"] != was["value"]
+                final[index] = {
+                    "index": index,
+                    "name": now["name"] or was["name"],
+                    "value": now["value"],
+                    "ok": was["ok"] and now["ok"] and not changed,
+                }
+                problem = was["problem"] or now["problem"] or ("another field changed this one" if changed else None)
+                if problem:
+                    final[index]["problem"] = problem
+            right = sum(field["ok"] for field in final.values())
+            message = f"{right} of {len(indices)} fields hold the value given. Nothing was submitted."
+            output = {"message": message, "fields": [final[index] for index in indices]}
+            left = await self._left_empty(browser, handles)
+            if boxes := [{"index": field["index"], "name": field["name"], "required": field["required"]} for field in left if field.pop("box", False)]:
+                output["message"] += (f" {len(boxes)} tick box(es) of this form are not ticked, see not_ticked."
+                                      " Tick those the task says yes to, and leave the rest.")
+                output["not_ticked"] = boxes
+            if empty := [field for field in left if field["index"] not in {box["index"] for box in boxes}]:
+                output["message"] += (f" {len(empty)} other field(s) of this form are still empty, see left_empty."
+                                      " Fill those the task gives a value for, and leave the rest.")
+                output["left_empty"] = empty
+            if left:
+                output["message"] += " To do so, call fill_form with only those fields: the index and the value, or true for a tick box."
+            return BrowserOpsResult(output=output, screenshot=await self._picture(next(iter(handles.values()))[0]) if handles else None)
+
+    @staticmethod
+    async def _picture(cdp) -> Optional[str]:
+        """The whole page, not only the part in view, without scrolling or renumbering anything. None if that fails."""
+        async def get():
+            size = (await cdp.cdp_client.send.Page.getLayoutMetrics(session_id=cdp.session_id))["cssContentSize"]
+            clip = {"x": 0, "y": 0, "width": min(size["width"], 1600), "height": min(size["height"], 3000), "scale": 1}
+            return (await cdp.cdp_client.send.Page.captureScreenshot(
+                params={"format": "png", "captureBeyondViewport": True, "clip": clip}, session_id=cdp.session_id))["data"]
+        try:
+            return await asyncio.wait_for(get(), FIELD_SECONDS)
+        except Exception as e:
+            logger.warning("No picture of the filled form: %s", type(e).__name__)
+            return None
+
+    async def _about_to_send(self, browser, element) -> Optional[dict]:
+        """What a click on this element would send, or None if it is no form's submit button."""
+        try:
+            handle = await self._resolve_element(browser, element)
+            found = await self._call_on(handle, ABOUT_TO_SEND)
+        except Exception as e:
+            logger.warning("A click could not be checked for a repeated form: %s", type(e).__name__)
+            return None
+        if not found.get("ok"):
+            return None
+        # Only hashes are kept, so the session doesn't hold on to personal details.
+        values = {hashlib.sha256(json.dumps(v).encode()).hexdigest() for v in found["values"]}
+        return {"page": found["page"], "values": values, "handle": handle}
+
+    async def _nothing_filled_in(self, browser, element) -> bool:
+        """True, once per page, if a click would send a form with text fields in which nothing was filled in."""
+        try:
+            found = await self._call_on(await self._resolve_element(browser, element), FILLED_IN)
+        except Exception as e:
+            logger.warning("A click could not be checked for an empty form: %s", type(e).__name__)
+            return False
+        asked = ("nothing filled in", found.get("page"))
+        if found.get("filled") or (found.get("blank") or 0) < 2 or asked in self.asked_about:
+            return False
+        self.asked_about.add(asked)
+        return True
+
+    def _already_sent(self, form: dict) -> bool:
+        """True if everything in the form was part of one that was sent. A new or changed value makes it another form."""
+        return any(page == form["page"] and form["values"] <= values for page, values in self.sent_forms)
+
+    def _adds_to_sent(self, form: dict) -> bool:
+        """True, once per form, if it holds all of one that was sent and more. That is either a retry of work that was
+        done or a correction the site asked for, and only the page tells which. Short forms such as searches are left out."""
+        if not any(page == form["page"] and len(values) >= 5 and values < form["values"] for page, values in self.sent_forms):
+            return False
+        asked = hashlib.sha256(json.dumps([form["page"], *sorted(form["values"])]).encode()).hexdigest()
+        new = asked not in self.asked_about
+        self.asked_about.add(asked)
+        return new
+
+    async def _note_sent(self, form: dict) -> None:
+        """Remember the form unless the page is still there and shows that nothing was sent."""
+        after = await self._call_on(form["handle"], "function () { return {ok: true, sent: this.ownerDocument.defaultView.__nocaSent}; }")
+        if not (after.get("ok") and after.get("sent") == 0):
+            self.sent_forms.append((form["page"], form["values"]))
+
+    async def _left_empty(self, browser, handles) -> list[dict]:
+        """The empty fields of the same form, with their indices and every choice they offer.
+
+        state shortens long lists of options, so an agent can take a form for finished
+        because the choice it needs was not shown. Only a help: a failure leaves it out.
+        """
+        async def look(index, element):
+            handle = await self._resolve_element(browser, element)
+            for (cdp, filled) in handles.values():
+                if cdp.session_id == handle[0].session_id:
+                    found = await handle[0].cdp_client.send.Runtime.callFunctionOn(params={
+                        "functionDeclaration": EMPTY_FIELD, "objectId": handle[1],
+                        "arguments": [{"objectId": filled}], "returnByValue": True}, session_id=cdp.session_id)
+                    return index, found.get("result", {}).get("value")
+            return index, None
+
+        others = [(index, node) for index, node in (browser._cached_selector_map or {}).items()
+                  # A menu that was just set can still be empty, when its "Select one" line was chosen.
+                  if (tag := str(node.node_name).lower()) == "select" or (tag in ("input", "textarea") and index not in handles)]
+        try:
+            looked = await asyncio.wait_for(
+                asyncio.gather(*(look(*other) for other in others[:100]), return_exceptions=True), FIELD_SECONDS)
+        except asyncio.TimeoutError:
+            return []
+        empty, groups = [], set()
+        for one in looked:
+            if isinstance(one, BaseException) or not one[1]:
+                continue
+            index, found = one
+            key = found.pop("key")
+            if key and key in groups:
+                continue
+            groups.add(key)
+            empty.append({"index": index, **found})
+        return empty
+
+    @staticmethod
+    async def _resolve_element(browser, element):
+        cdp = await browser.cdp_client_for_node(element)
+        found = await cdp.cdp_client.send.DOM.resolveNode(
+            params={"backendNodeId": element.backend_node_id}, session_id=cdp.session_id)
+        return cdp, found["object"]["objectId"]
+
+    @staticmethod
+    async def _call_on(handle, function: str, *arguments) -> dict:
+        """Run a form_fill function on one element. A failure is a report, never an exception."""
+        cdp, object_id = handle
+        try:
+            # A pop-up or a page that is leaving would keep this waiting for good.
+            answer = await asyncio.wait_for(cdp.cdp_client.send.Runtime.callFunctionOn(params={
+                "functionDeclaration": function, "objectId": object_id, "userGesture": True,
+                "arguments": [{"value": argument} for argument in arguments], "returnByValue": True,
+            }, session_id=cdp.session_id), FIELD_SECONDS)
+            if not answer.get("exceptionDetails"):
+                return answer["result"]["value"]
+        except Exception as e:
+            logger.warning("A form field could not be reached: %s", type(e).__name__)
+        return {"ok": False, "problem": "the page changed or refused; get the state again", "name": None, "value": None}
+
     async def _clipboard_evaluate(self, browser, expression):
         """Focus the owned tab and propagate JavaScript clipboard failures."""
         # browser-use 0.9 exposes the focused tab's session as agent_focus;
@@ -984,6 +1251,11 @@ class BrowserUseUtil(BaseModel):
                     # Use the LLM representation which is already formatted for readability
                     content = state.dom_state.llm_representation()
                     content = BeautifulSoup(clean(content), "lxml").text
+                    others = [t for t in state.tabs or [] if str(t.url).startswith(("http://", "https://"))]
+                    if state.url == "about:blank" and others:
+                        # Another tool may have opened the page in its own tab.
+                        content = "This tab is empty. Use switch_tab with one of these: " + "; ".join(
+                            f"{t.target_id[-4:]} {t.url}" for t in others[:10])
 
                     return BrowserOpsResult(output=content)
                 else:
@@ -1081,7 +1353,11 @@ class BrowserUseUtil(BaseModel):
                 # Use GetDropdownOptionsEvent for browser-use 0.7.0
                 dropdown_event = GetDropdownOptionsEvent(node=element)
                 await browser.event_bus.dispatch(dropdown_event)
-                options = await dropdown_event.event_result(raise_if_any=True)
+                try:
+                    options = await dropdown_event.event_result(raise_if_any=True)
+                except Exception as e:
+                    logger.warning("No dropdown options at index %s: %s", index, type(e).__name__)
+                    return BrowserOpsResult(status_code=422, error=f"Element {index} is not a dropdown: {e}")
                 return BrowserOpsResult(output=options)
             except Exception as e:
                 return BrowserOpsResult(
@@ -1101,9 +1377,14 @@ class BrowserUseUtil(BaseModel):
                         error=f"Element with index {index} not found"
                     )
 
-                options_event = GetDropdownOptionsEvent(node=element)
-                await browser.event_bus.dispatch(options_event)
-                data = await options_event.event_result(raise_if_any=True)
+                try:
+                    options_event = GetDropdownOptionsEvent(node=element)
+                    await browser.event_bus.dispatch(options_event)
+                    data = await options_event.event_result(raise_if_any=True)
+                except Exception as e:
+                    # Nothing was chosen yet, so the caller can correct itself and go on.
+                    logger.warning("No dropdown options at index %s: %s", index, type(e).__name__)
+                    return BrowserOpsResult(status_code=422, error=f"Element {index} is not a dropdown; nothing was changed: {e}")
                 if isinstance(data, str):
                     try:
                         data = json.loads(data)
@@ -1136,6 +1417,11 @@ class BrowserUseUtil(BaseModel):
                     ),
                     None,
                 )
+                if option_text is None:
+                    # Models often send the choice's text. Take it when exactly one option has it.
+                    texts = [o["text"] for o in options if isinstance(o, dict) and isinstance(o.get("text"), str)]
+                    named = [t for t in texts if t.strip().lower() == option_index.strip().lower()]
+                    option_text = named[0] if len(named) == 1 else None
                 if option_text is None:
                     return BrowserOpsResult(error="Dropdown option index not found", status_code=422)
                 select_event = SelectDropdownOptionEvent(

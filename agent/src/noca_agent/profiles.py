@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Modified by Open Frontiers in 2026. See the top of README.md for what changed.
 
 """Explicit execution profiles and shared agent-side tools."""
 
@@ -115,6 +116,20 @@ def _grid_tool(tool, scale: int):
     return wrapped
 
 
+def _task_browser(clients):
+    """The browser tool as the agent gets it: the session stays open until NOCA closes it after the task.
+
+    The controller remembers per session which forms were sent, so a new session would allow a duplicate.
+    """
+    @wraps(clients.browser)
+    async def browser(*args, **kwargs):
+        if "cleanup" in (*args[:1], kwargs.get("command")):
+            return {"session_id": clients.browser_session_id, "closed": False,
+                    "message": "The session stays open until the task ends. NOCA closes it then."}
+        return await clients.browser(*args, **kwargs)
+    return browser
+
+
 def profile_tools(profile: str, clients: ServiceClients, workspace: Path):
     root = task_workspace(workspace)
 
@@ -204,7 +219,7 @@ def profile_tools(profile: str, clients: ServiceClients, workspace: Path):
             tools = [_grid_tool(tool, scale) for tool in tools]
         return [*tools, interaction.accessibility, transfer_artifact, transfer_status, wait]
     if profile == "browser_use":
-        return [clients.browser, wait]
+        return [_task_browser(clients), wait]
     if profile == "terminal_use":
         return [clients.terminal, local_file, task_command, local_command, transfer_artifact, transfer_status, wait]
     raise ValueError("Unknown execution profile")
