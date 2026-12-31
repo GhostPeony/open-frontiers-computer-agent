@@ -38,7 +38,7 @@ It is experimental. Don't use it with patient data or other sensitive records.
 | Several agents running side by side, measured | Planned |
 | Lessons kept from failed tasks | Being tested, not included yet |
 
-This fork is based on NOCA v0.0.2, released December 23, 2026.
+This fork is based on NOCA v0.0.2, released December 23, 2026. It also includes [NVIDIA's later fix](https://github.com/NVIDIA/NOCA/pull/238) that stops requests from reaching the browser and terminal services without the access token.
 
 ## Results so far: web forms
 
